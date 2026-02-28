@@ -121,33 +121,52 @@ fn safe_resolve_parent(path: &str) -> Result<std::path::PathBuf, serde_json::Val
 // ---------------------------------------------------------------------------
 
 /// SSRF protection: check if a hostname resolves to a private/internal IP.
-/// This defeats DNS rebinding by checking the RESOLVED address, not the hostname.
-fn is_ssrf_target(url: &str) -> Result<(), serde_json::Value> {
+///
+/// Returns `Ok(Some((domain, resolved_addrs)))` with the resolved addresses
+/// so callers can pin them in the HTTP client to prevent DNS rebinding TOCTOU.
+/// Returns `Ok(None)` if DNS resolution failed.
+fn is_ssrf_target(url: &str) -> Result<Option<(String, Vec<std::net::SocketAddr>)>, serde_json::Value> {
     // Only allow http:// and https:// schemes (block file://, gopher://, ftp://)
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(json!({"error": "Only http:// and https:// URLs are allowed"}));
     }
 
     let host = extract_host_from_url(url);
-    let hostname = host.split(':').next().unwrap_or(&host);
+    // Handle IPv6 bracket notation: [::1] → extract inside brackets for matching
+    let hostname = if host.starts_with('[') {
+        host.find(']')
+            .map(|i| &host[..=i])
+            .unwrap_or(&host)
+    } else {
+        host.split(':').next().unwrap_or(&host)
+    };
 
     // Check hostname-based blocklist first (catches metadata endpoints)
     let blocked_hostnames = [
         "localhost",
+        "ip6-localhost",
         "metadata.google.internal",
         "metadata.aws.internal",
         "instance-data",
         "169.254.169.254",
+        "100.100.100.200", // Alibaba Cloud IMDS
+        "192.0.0.192",     // Azure IMDS alternative
+        "0.0.0.0",
+        "::1",
+        "[::1]",
     ];
     if blocked_hostnames.contains(&hostname) {
         return Err(json!({"error": format!("SSRF blocked: {hostname} is a restricted hostname")}));
     }
 
-    // Resolve DNS and check every returned IP
+    // Resolve DNS and check every returned IP.
+    // SECURITY: Return the resolved addresses so callers can pin them in
+    // the HTTP client, preventing DNS rebinding TOCTOU attacks.
     let port = if url.starts_with("https") { 443 } else { 80 };
     let socket_addr = format!("{hostname}:{port}");
     if let Ok(addrs) = socket_addr.to_socket_addrs() {
-        for addr in addrs {
+        let resolved: Vec<std::net::SocketAddr> = addrs.collect();
+        for addr in &resolved {
             let ip = addr.ip();
             if ip.is_loopback() || ip.is_unspecified() || is_private_ip(&ip) {
                 return Err(json!({"error": format!(
@@ -155,8 +174,10 @@ fn is_ssrf_target(url: &str) -> Result<(), serde_json::Value> {
                 )}));
             }
         }
+        Ok(Some((hostname.to_string(), resolved)))
+    } else {
+        Ok(None)
     }
-    Ok(())
 }
 
 fn is_private_ip(ip: &std::net::IpAddr) -> bool {
@@ -196,15 +217,17 @@ fn host_fs_read(state: &GuestState, params: &serde_json::Value) -> serde_json::V
         Some(p) => p,
         None => return json!({"error": "Missing 'path' parameter"}),
     };
-    // Check capability with raw path first
-    if let Err(e) = check_capability(&state.capabilities, &Capability::FileRead(path.to_string())) {
-        return e;
-    }
-    // SECURITY: Reject path traversal after capability gate
+    // SECURITY: Canonicalize BEFORE capability check to prevent symlink escape.
+    // If we check capabilities on the raw path and then read the canonical path,
+    // a symlink under a permitted directory can point to arbitrary files.
     let canonical = match safe_resolve_path(path) {
         Ok(c) => c,
         Err(e) => return e,
     };
+    let canonical_str = canonical.to_string_lossy().to_string();
+    if let Err(e) = check_capability(&state.capabilities, &Capability::FileRead(canonical_str)) {
+        return e;
+    }
     match std::fs::read_to_string(&canonical) {
         Ok(content) => json!({"ok": content}),
         Err(e) => json!({"error": format!("fs_read failed: {e}")}),
@@ -220,18 +243,18 @@ fn host_fs_write(state: &GuestState, params: &serde_json::Value) -> serde_json::
         Some(c) => c,
         None => return json!({"error": "Missing 'content' parameter"}),
     };
-    // Check capability with raw path first
-    if let Err(e) = check_capability(
-        &state.capabilities,
-        &Capability::FileWrite(path.to_string()),
-    ) {
-        return e;
-    }
-    // SECURITY: Reject path traversal after capability gate
+    // SECURITY: Canonicalize BEFORE capability check to prevent symlink escape.
     let write_path = match safe_resolve_parent(path) {
         Ok(p) => p,
         Err(e) => return e,
     };
+    let canonical_str = write_path.to_string_lossy().to_string();
+    if let Err(e) = check_capability(
+        &state.capabilities,
+        &Capability::FileWrite(canonical_str),
+    ) {
+        return e;
+    }
     match std::fs::write(&write_path, content) {
         Ok(()) => json!({"ok": true}),
         Err(e) => json!({"error": format!("fs_write failed: {e}")}),
@@ -243,15 +266,15 @@ fn host_fs_list(state: &GuestState, params: &serde_json::Value) -> serde_json::V
         Some(p) => p,
         None => return json!({"error": "Missing 'path' parameter"}),
     };
-    // Check capability with raw path first
-    if let Err(e) = check_capability(&state.capabilities, &Capability::FileRead(path.to_string())) {
-        return e;
-    }
-    // SECURITY: Reject path traversal after capability gate
+    // SECURITY: Canonicalize BEFORE capability check to prevent symlink escape.
     let canonical = match safe_resolve_path(path) {
         Ok(c) => c,
         Err(e) => return e,
     };
+    let canonical_str = canonical.to_string_lossy().to_string();
+    if let Err(e) = check_capability(&state.capabilities, &Capability::FileRead(canonical_str)) {
+        return e;
+    }
     match std::fs::read_dir(&canonical) {
         Ok(entries) => {
             let names: Vec<String> = entries
@@ -279,10 +302,12 @@ fn host_net_fetch(state: &GuestState, params: &serde_json::Value) -> serde_json:
         .unwrap_or("GET");
     let body = params.get("body").and_then(|b| b.as_str()).unwrap_or("");
 
-    // SECURITY: SSRF protection — check resolved IP against private ranges
-    if let Err(e) = is_ssrf_target(url) {
-        return e;
-    }
+    // SECURITY: SSRF protection — check resolved IP against private ranges.
+    // Returns resolved addresses to pin in reqwest, preventing DNS rebinding.
+    let ssrf_result = match is_ssrf_target(url) {
+        Ok(result) => result,
+        Err(e) => return e,
+    };
 
     // Extract host:port from URL for capability check
     let host = extract_host_from_url(url);
@@ -291,7 +316,15 @@ fn host_net_fetch(state: &GuestState, params: &serde_json::Value) -> serde_json:
     }
 
     state.tokio_handle.block_on(async {
-        let client = reqwest::Client::new();
+        // SECURITY: Build a per-request client with pinned DNS resolution and
+        // disabled redirects to prevent both DNS rebinding and redirect-based
+        // SSRF bypass attacks.
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some((domain, addrs)) = ssrf_result {
+            builder = builder.resolve_to_addrs(&domain, &addrs);
+        }
+        let client = builder.build().unwrap_or_default();
         let request = match method.to_uppercase().as_str() {
             "POST" => client.post(url).body(body.to_string()),
             "PUT" => client.put(url).body(body.to_string()),
@@ -312,9 +345,22 @@ fn host_net_fetch(state: &GuestState, params: &serde_json::Value) -> serde_json:
 }
 
 /// Extract host:port from a URL for capability checking.
+/// Handles IPv6 bracket notation: `http://[::1]:8080/path` → `[::1]:8080`
 fn extract_host_from_url(url: &str) -> String {
     if let Some(after_scheme) = url.split("://").nth(1) {
         let host_port = after_scheme.split('/').next().unwrap_or(after_scheme);
+        // Handle IPv6 bracket notation: [::1]:8080 or [::1]
+        if host_port.starts_with('[') {
+            if let Some(bracket_end) = host_port.find(']') {
+                let ipv6_host = &host_port[..=bracket_end]; // includes brackets
+                let after_bracket = &host_port[bracket_end + 1..];
+                if let Some(port) = after_bracket.strip_prefix(':') {
+                    return format!("{ipv6_host}:{port}");
+                }
+                let default_port = if url.starts_with("https") { 443 } else { 80 };
+                return format!("{ipv6_host}:{default_port}");
+            }
+        }
         if host_port.contains(':') {
             host_port.to_string()
         } else if url.starts_with("https") {
@@ -501,6 +547,7 @@ mod tests {
             kernel: None,
             agent_id: "test-agent".to_string(),
             tokio_handle: tokio::runtime::Handle::current(),
+            store_limits: wasmtime::StoreLimitsBuilder::new().build(),
         }
     }
 
@@ -664,5 +711,38 @@ mod tests {
             extract_host_from_url("http://example.com"),
             "example.com:80"
         );
+    }
+
+    #[test]
+    fn test_extract_host_ipv6_bracket_notation() {
+        assert_eq!(
+            extract_host_from_url("http://[::1]:8080/path"),
+            "[::1]:8080"
+        );
+        assert_eq!(
+            extract_host_from_url("https://[::1]/path"),
+            "[::1]:443"
+        );
+        assert_eq!(
+            extract_host_from_url("http://[::1]/path"),
+            "[::1]:80"
+        );
+    }
+
+    #[test]
+    fn test_ssrf_blocks_ipv6_localhost() {
+        assert!(is_ssrf_target("http://[::1]/secret").is_err());
+        assert!(is_ssrf_target("http://[::1]:8080/api").is_err());
+        assert!(is_ssrf_target("https://[::1]/admin").is_err());
+    }
+
+    #[test]
+    fn test_ssrf_blocks_cloud_metadata() {
+        // Alibaba Cloud IMDS
+        assert!(is_ssrf_target("http://100.100.100.200/latest/meta-data/").is_err());
+        // Azure IMDS alternative
+        assert!(is_ssrf_target("http://192.0.0.192/metadata/instance").is_err());
+        // Zero IP
+        assert!(is_ssrf_target("http://0.0.0.0/").is_err());
     }
 }
